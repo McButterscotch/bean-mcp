@@ -1,7 +1,7 @@
-"""Business logic. Knows nothing about MCP, so it can be tested on its own.
+"""Business logic: the rules of the shop. Knows nothing about HTTP or MCP.
 
-Functions raise ShopError with a message written for the model: say what went
-wrong AND what to do instead, so Claude can correct itself.
+Errors are typed so the API can map them to the right HTTP status:
+  NotFound -> 404, Conflict -> 409, ShopError -> 400.
 """
 import json
 from datetime import date, datetime, timezone
@@ -9,17 +9,24 @@ from datetime import date, datetime, timezone
 from .db import DOCS_DIR, connect
 
 ROASTS = {"light", "medium", "dark"}
-# Allowed status changes. Cancelling goes through cancel_order() only.
 TRANSITIONS = {"new": {"paid"}, "paid": {"shipped"}, "shipped": set(), "cancelled": set()}
 CANCELLABLE = {"new", "paid"}
 MAX_PAGE = 50
 
 
 class ShopError(ValueError):
-    pass
+    """The request is invalid (bad input)."""
 
 
-def _now() -> str:
+class NotFound(ShopError):
+    """Something the request refers to does not exist."""
+
+
+class Conflict(ShopError):
+    """The request is valid, but the current state does not allow it (stock, status)."""
+
+
+def now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -30,13 +37,17 @@ def _parse_date(value: str, field: str) -> date:
         raise ShopError(f"{field} must be a date like 2026-12-01, got '{value}'.") from None
 
 
-def audit(tool: str, args: dict, result: str) -> None:
-    """Every write is recorded, so you can see exactly what Claude changed."""
+def audit(actor: str, action: str, args: dict, result: str) -> None:
     with connect() as c:
         c.execute(
-            "INSERT INTO audit_log (ts, tool, args, result) VALUES (?, ?, ?, ?)",
-            (_now(), tool, json.dumps(args, default=str), result),
+            "INSERT INTO audit_log (ts, actor, tool, args, result) VALUES (?, ?, ?, ?, ?)",
+            (now(), actor, action, json.dumps(args, default=str), result),
         )
+
+
+def recent_audit(limit: int = 50) -> list[dict]:
+    with connect() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))]
 
 
 # ---------------------------------------------------------------- read
@@ -68,7 +79,7 @@ def get_customer(email_or_id: str) -> dict:
         else:
             row = c.execute("SELECT * FROM customers WHERE email = ?", (key,)).fetchone()
         if row is None:
-            raise ShopError(f"No customer found for '{key}'. Use an exact email address or a numeric customer id.")
+            raise NotFound(f"No customer found for '{key}'. Use an exact email address or a numeric customer id.")
         orders = [
             dict(o)
             for o in c.execute(
@@ -100,7 +111,7 @@ def get_order(order_id: int) -> dict:
             (order_id,),
         ).fetchone()
         if o is None:
-            raise ShopError(f"Order {order_id} does not exist. Use list_orders to find order ids.")
+            raise NotFound(f"Order {order_id} does not exist. Use list_orders to find order ids.")
         lines = [
             dict(r)
             for r in c.execute(
@@ -149,12 +160,13 @@ def list_orders(status: str | None = None, since: str | None = None, customer_id
 GROUP_EXPR = {  # fixed whitelist, so it is safe to put in SQL
     "product": "p.name",
     "city": "cu.city",
+    "customer": "cu.name || ' (' || cu.email || ')'",
     "week": "strftime('%Y-W%W', o.created_at)",
     "month": "strftime('%Y-%m', o.created_at)",
 }
 
 
-def sales_summary(start: str, end: str, group_by: str = "product") -> dict:
+def sales_summary(start: str, end: str, group_by: str = "product", top: int | None = None) -> dict:
     s, e = _parse_date(start, "start"), _parse_date(end, "end")
     if s > e:
         raise ShopError("start must be on or before end.")
@@ -167,13 +179,15 @@ def sales_summary(start: str, end: str, group_by: str = "product") -> dict:
               JOIN customers cu ON cu.id = o.customer_id
               WHERE o.status != 'cancelled' AND date(o.created_at) BETWEEN ? AND ?"""
     params = [s.isoformat(), e.isoformat()]
+    group_sql = f"""SELECT {expr} AS grp, COUNT(DISTINCT o.id) AS orders,
+                           ROUND(SUM(l.qty_kg), 1) AS kg, ROUND(SUM(l.qty_kg * l.unit_price), 2) AS revenue_eur
+                    {base} GROUP BY grp ORDER BY revenue_eur DESC"""
+    group_params = list(params)
+    if top is not None:
+        group_sql += " LIMIT ?"
+        group_params.append(top)
     with connect() as c:
-        rows = c.execute(
-            f"""SELECT {expr} AS grp, COUNT(DISTINCT o.id) AS orders,
-                       ROUND(SUM(l.qty_kg), 1) AS kg, ROUND(SUM(l.qty_kg * l.unit_price), 2) AS revenue_eur
-                {base} GROUP BY grp ORDER BY revenue_eur DESC""",
-            params,
-        ).fetchall()
+        rows = c.execute(group_sql, group_params).fetchall()
         tot = c.execute(
             f"""SELECT COUNT(DISTINCT o.id) AS orders, ROUND(COALESCE(SUM(l.qty_kg), 0), 1) AS kg,
                        ROUND(COALESCE(SUM(l.qty_kg * l.unit_price), 0), 2) AS revenue_eur {base}""",
@@ -210,13 +224,13 @@ def doc_names() -> list[str]:
 
 
 def read_doc(name: str) -> str:
-    # Only names that exist in docs/ are allowed: no "../../etc/passwd" tricks.
     if name not in doc_names():
-        raise ShopError(f"Unknown document '{name}'. Available: {doc_names()}.")
+        raise NotFound(f"Unknown document '{name}'. Available: {doc_names()}.")
     return (DOCS_DIR / f"{name}.md").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------- write
+# No audit calls here: the API layer knows WHO did it, so it writes the audit row.
 
 
 def create_order(customer_id: int, lines: list[dict]) -> dict:
@@ -227,21 +241,20 @@ def create_order(customer_id: int, lines: list[dict]) -> dict:
         wanted[line["product_id"]] = wanted.get(line["product_id"], 0) + line["qty_kg"]
     with connect() as c:
         if c.execute("SELECT 1 FROM customers WHERE id = ?", (customer_id,)).fetchone() is None:
-            raise ShopError(f"Customer {customer_id} does not exist. Look the customer up with get_customer first.")
+            raise NotFound(f"Customer {customer_id} does not exist. Look the customer up with get_customer first.")
         products = {}
         for pid, qty in wanted.items():
             p = c.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
             if p is None:
-                raise ShopError(f"Product {pid} does not exist. Use search_products to find product ids.")
+                raise NotFound(f"Product {pid} does not exist. Use search_products to find product ids.")
             if p["stock_kg"] < qty:
-                raise ShopError(
+                raise Conflict(
                     f"Not enough stock for {p['name']}: {p['stock_kg']} kg available, {qty} kg requested. "
                     "Lower the quantity or restock first."
                 )
             products[pid] = p
-        cur = c.execute(
-            "INSERT INTO orders (customer_id, status, created_at) VALUES (?, 'new', ?)", (customer_id, _now())
-        )
+        cur = c.execute("INSERT INTO orders (customer_id, status, created_at) VALUES (?, 'new', ?)",
+                        (customer_id, now()))
         order_id = cur.lastrowid
         for pid, qty in wanted.items():
             c.execute(
@@ -249,24 +262,21 @@ def create_order(customer_id: int, lines: list[dict]) -> dict:
                 (order_id, pid, qty, products[pid]["price_eur"]),
             )
             c.execute("UPDATE products SET stock_kg = stock_kg - ? WHERE id = ?", (qty, pid))
-    result = get_order(order_id)
-    audit("create_order", {"customer_id": customer_id, "lines": lines}, f"order {order_id}, EUR {result['total_eur']}")
-    return result
+    return get_order(order_id)
 
 
 def update_order_status(order_id: int, status: str) -> dict:
     if status == "cancelled":
-        raise ShopError("Use cancel_order to cancel an order.")
+        raise ShopError("Use the cancel endpoint to cancel an order.")
     order = get_order(order_id)
     allowed = TRANSITIONS[order["status"]]
     if status not in allowed:
-        raise ShopError(
+        raise Conflict(
             f"Order {order_id} is '{order['status']}' and cannot move to '{status}'. "
             f"Allowed next status: {sorted(allowed) or 'none'}."
         )
     with connect() as c:
         c.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
-    audit("update_order_status", {"order_id": order_id, "status": status}, f"{order['status']} -> {status}")
     return get_order(order_id)
 
 
@@ -276,28 +286,16 @@ def restock_product(product_id: int, kg: float) -> dict:
     with connect() as c:
         cur = c.execute("UPDATE products SET stock_kg = stock_kg + ? WHERE id = ?", (kg, product_id))
         if cur.rowcount == 0:
-            raise ShopError(f"Product {product_id} does not exist.")
-        p = dict(c.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone())
-    audit("restock_product", {"product_id": product_id, "kg": kg}, f"{p['name']} now {p['stock_kg']} kg")
-    return p
+            raise NotFound(f"Product {product_id} does not exist.")
+        return dict(c.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone())
 
 
-def cancel_order(order_id: int, reason: str, confirm: bool) -> dict:
+def cancel_order(order_id: int, reason: str) -> dict:
     order = get_order(order_id)
     if order["status"] not in CANCELLABLE:
-        raise ShopError(f"Order {order_id} is '{order['status']}'; only new or paid orders can be cancelled.")
-    if not confirm:
-        # Two-step pattern: the first call only previews. The model has to show
-        # this to the user and call again with confirm=true.
-        return {
-            "cancelled": False,
-            "preview": order,
-            "next_step": "Nothing changed yet. Show this order to the user, ask them to confirm, "
-                         "then call cancel_order again with confirm=true.",
-        }
+        raise Conflict(f"Order {order_id} is '{order['status']}'; only new or paid orders can be cancelled.")
     with connect() as c:
         c.execute("UPDATE orders SET status = 'cancelled', cancel_reason = ? WHERE id = ?", (reason, order_id))
         for line in order["lines"]:
             c.execute("UPDATE products SET stock_kg = stock_kg + ? WHERE id = ?", (line["qty_kg"], line["product_id"]))
-    audit("cancel_order", {"order_id": order_id, "reason": reason}, f"cancelled, EUR {order['total_eur']}")
-    return {"cancelled": True, "order": get_order(order_id)}
+    return get_order(order_id)

@@ -13,5 +13,8 @@ python3 -m venv .venv
 if [ ! -f shop.db ]; then
     .venv/bin/python seed.py
 fi
-chmod +x run.sh
-echo "Done. Test with:  ./run.sh   (it waits silently for MCP messages on stdin; Ctrl+C to stop)"
+if [ ! -f .env ]; then
+    .venv/bin/python create_users.py
+fi
+chmod +x run_api.sh run_mcp.sh
+echo "Done. Start the API with ./run_api.sh, then point Claude at ./run_mcp.sh"

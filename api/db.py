@@ -1,4 +1,4 @@
-"""SQLite connection + schema. All queries elsewhere use parameters (never f-strings with user input)."""
+"""SQLite connection + schema. Only the API talks to the database."""
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS products (
     name             TEXT NOT NULL UNIQUE,
     origin           TEXT NOT NULL,
     roast            TEXT NOT NULL CHECK (roast IN ('light', 'medium', 'dark')),
-    price_eur        REAL NOT NULL CHECK (price_eur > 0),      -- price per kg
+    price_eur        REAL NOT NULL CHECK (price_eur > 0),
     stock_kg         REAL NOT NULL CHECK (stock_kg >= 0),
     reorder_level_kg REAL NOT NULL
 );
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS customers (
     email     TEXT NOT NULL UNIQUE COLLATE NOCASE,
     city      TEXT NOT NULL,
     joined_at TEXT NOT NULL,
-    notes     TEXT                                             -- free text, written by staff
+    notes     TEXT
 );
 CREATE TABLE IF NOT EXISTS orders (
     id            INTEGER PRIMARY KEY,
@@ -39,12 +39,26 @@ CREATE TABLE IF NOT EXISTS order_lines (
     qty_kg     REAL NOT NULL CHECK (qty_kg > 0),
     unit_price REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS users (
+    id       INTEGER PRIMARY KEY,
+    name     TEXT NOT NULL UNIQUE,
+    role     TEXT NOT NULL CHECK (role IN ('viewer', 'staff', 'owner')),
+    key_hash TEXT NOT NULL UNIQUE          -- only a hash is stored, never the key itself
+);
 CREATE TABLE IF NOT EXISTS audit_log (
     id     INTEGER PRIMARY KEY,
     ts     TEXT NOT NULL,
+    actor  TEXT NOT NULL,                  -- which user (API key) made the change
     tool   TEXT NOT NULL,
     args   TEXT NOT NULL,
     result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS idempotency (
+    key        TEXT NOT NULL,
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    response   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (key, user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
 CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at);

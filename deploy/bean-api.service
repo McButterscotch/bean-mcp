@@ -1,11 +1,11 @@
 [Unit]
-Description=Bean There MCP server (HTTP, localhost only)
+Description=Bean There API (FastAPI, localhost only)
 After=network.target
 
 [Service]
 User=thomas
 WorkingDirectory=/home/thomas/bean-mcp
-ExecStart=/home/thomas/bean-mcp/run.sh --http
+ExecStart=/home/thomas/bean-mcp/run_api.sh
 Restart=on-failure
 # Sandboxing: the service can only write to its own folder.
 NoNewPrivileges=true

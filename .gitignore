@@ -1,3 +1,6 @@
-*/.venv
+.venv/
+__pycache__/
 shop.db
-*/__pycache__
+# Secrets: API keys must never be committed.
+.env
+keys.local

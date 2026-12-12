@@ -13,7 +13,7 @@ import random
 import sys
 from datetime import datetime, timedelta
 
-from bean_mcp import db
+from api import db
 
 rng = random.Random(42)
 
