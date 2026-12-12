@@ -1,0 +1,17 @@
+[Unit]
+Description=Bean There MCP server (HTTP, localhost only)
+After=network.target
+
+[Service]
+User=thomas
+WorkingDirectory=/home/thomas/bean-mcp
+ExecStart=/home/thomas/bean-mcp/run.sh --http
+Restart=on-failure
+# Sandboxing: the service can only write to its own folder.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/thomas/bean-mcp
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
